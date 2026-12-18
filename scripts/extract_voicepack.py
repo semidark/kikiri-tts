@@ -181,6 +181,29 @@ class StyleEncoder(nn.Module):
 # ── Main extraction logic ───────────────────────────────────────────────
 
 
+def _converge_spectral_norms(module, tolerance=1e-6, max_iterations=10000):
+    """Run every spectral normalization's power iteration in `module` until its
+    estimate stops moving (u changing by under `tolerance`, relative, in one
+    iteration; float32 resolves about 1.2e-7), at most `max_iterations` times."""
+    from torch.nn.utils import parametrize
+
+    with torch.no_grad():
+        for m in module.modules():
+            if not parametrize.is_parametrized(m, "weight"):
+                continue
+            for p in m.parametrizations.weight:
+                if "SpectralNorm" not in type(p).__name__:
+                    continue
+                mode = m.training
+                m.train()
+                for _ in range(max_iterations):
+                    before = p._u.clone()
+                    m.weight  # in train mode, each access is one iteration
+                    if (p._u - before).norm() <= tolerance * before.norm():
+                        break
+                m.train(mode)
+
+
 def extract_voicepack(
     model_path: str,
     audio_dir: str,
@@ -229,7 +252,7 @@ def extract_voicepack(
         return state_dict
 
     print(f"Loading checkpoint: {model_path}")
-    checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(model_path, map_location="cpu", weights_only=True)
     net = checkpoint["net"]
 
     # Kokoro-82M architecture: dim_in=64, style_dim=128, hidden_dim=512
@@ -243,7 +266,7 @@ def extract_voicepack(
     if style_encoder_model:
         print(f"Loading style_encoder from separate checkpoint: {style_encoder_model}")
         se_checkpoint = torch.load(
-            style_encoder_model, map_location="cpu", weights_only=False
+            style_encoder_model, map_location="cpu", weights_only=True
         )
         se_net = se_checkpoint["net"]
         style_encoder.load_state_dict(strip_prefix(se_net["style_encoder"]))
@@ -279,6 +302,10 @@ def extract_voicepack(
             else strip_prefix(net["style_encoder"])
         )
 
+    # A checkpoint's spectral-norm estimates can lag its weights, and eval mode uses
+    # them as saved: converge them first.
+    for encoder in (style_encoder, predictor_encoder):
+        _converge_spectral_norms(encoder)
     style_encoder = style_encoder.to(device).eval()
     predictor_encoder = predictor_encoder.to(device).eval()
 
